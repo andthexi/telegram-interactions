@@ -395,7 +395,7 @@ export class InteractionStore {
   listPendingDelivery(): InteractionRecord[] {
     const rows = this.database
       .prepare(`${interactionSelect}
-        WHERE i.state IN ('queued', 'delivery_uncertain')
+        WHERE i.state = 'queued'
           AND (i.kind <> 'notice' OR NOT EXISTS (
             SELECT 1 FROM delivery_attempts AS attempt WHERE attempt.interaction_id = i.id
           ))

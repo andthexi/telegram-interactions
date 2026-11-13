@@ -161,6 +161,21 @@ describe('Telegram rendering and delivery', () => {
     expect(store.activeCallbackBindings(interaction.interactionId)).toEqual([]);
   });
 
+  it('does not retry an ambiguous delivery automatically', async () => {
+    const interaction = store.submit(
+      'jobsearch',
+      'job-search',
+      submission('notification', { ...common, acknowledgeLabel: 'Acknowledge' }),
+    );
+    const transport = new FakeTransport(1, true);
+    const delivery = new TelegramDelivery(store, transport, { sleep: async () => undefined });
+
+    await expect(delivery.deliver(interaction.interactionId)).rejects.toThrowError(DeliveryFailed);
+    expect(transport.calls).toBe(1);
+    expect(store.getInteraction(interaction.interactionId).state).toBe('delivery_uncertain');
+    expect(store.listPendingDelivery().map((item) => item.interactionId)).not.toContain(interaction.interactionId);
+  });
+
   it('delivers a passive notice once without buttons or retry', async () => {
     const interaction = store.submit('jobsearch', 'job-search', submission('notice', common));
     const transport = new FakeTransport(1);

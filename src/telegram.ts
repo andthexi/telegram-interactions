@@ -240,6 +240,7 @@ export class TelegramDelivery {
       } catch (error) {
         if (!(error instanceof TelegramDeliveryError)) throw error;
         this.store.recordDeliveryAttempt(interactionId, error.uncertain ? 'uncertain' : 'failed', error.code);
+        if (error.uncertain) throw new DeliveryFailed(`delivery outcome is ambiguous: ${error.code}`);
         if (attempt === maxAttempts) {
           throw new DeliveryFailed(`delivery failed after 3 attempts: ${error.code}`);
         }
