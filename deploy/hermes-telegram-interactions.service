@@ -4,8 +4,10 @@ Description=Shared Hermes Telegram Interaction Service
 [Service]
 Type=simple
 WorkingDirectory=%h/telegram-interactions
-EnvironmentFile=-%h/telegram-interactions/.env
-ExecStart=/home/hermes/.asdf/installs/nodejs/26.7.0/bin/node --env-file-if-exists=.env node_modules/tsx/dist/cli.mjs src/main.ts
+EnvironmentFile=%h/telegram-interactions/.env
+Environment=ASDF_DATA_DIR=%h/.asdf
+Environment=PATH=%h/.local/bin:%h/.asdf/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node --env-file-if-exists=.env node_modules/tsx/dist/cli.mjs src/main.ts
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

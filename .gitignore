@@ -6,5 +6,7 @@ coverage/
 *.db-wal
 *.sock
 .env
+.env.*
+!.env.example
 runtime/
 migration/snapshots/

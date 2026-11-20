@@ -1,3 +1,5 @@
+import { loadSocketPaths } from './socket-paths.js';
+
 const interval = (name: string, value: string | undefined, defaultValue: number, minimum: number): number => {
   if (value === undefined || value.trim().length === 0) return defaultValue;
   const parsed = Number(value);
@@ -32,19 +34,8 @@ export interface RuntimeConfig {
   defaultAllowedUserId: number;
 }
 
-export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): RuntimeConfig {
-  const databasePath = env.TELEGRAM_INTERACTIONS_DATABASE_PATH;
-  if (databasePath === undefined || databasePath.trim().length === 0) {
-    throw new Error('missing environment variable: TELEGRAM_INTERACTIONS_DATABASE_PATH');
-  }
-  const socketPath = env.TELEGRAM_INTERACTIONS_SOCKET_PATH;
-  if (socketPath === undefined || socketPath.trim().length === 0) {
-    throw new Error('missing environment variable: TELEGRAM_INTERACTIONS_SOCKET_PATH');
-  }
-  const resultEventsSocketPath = env.TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET;
-  if (resultEventsSocketPath === undefined || resultEventsSocketPath.trim().length === 0) {
-    throw new Error('missing environment variable: TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET');
-  }
+export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env, repositoryRoot = process.cwd()): RuntimeConfig {
+  const socketPaths = loadSocketPaths(env, repositoryRoot);
   const token = env.TELEGRAM_INTERACTIONS_BOT_TOKEN;
   if (token === undefined || token.trim().length === 0) {
     throw new Error('missing environment variable: TELEGRAM_INTERACTIONS_BOT_TOKEN');
@@ -55,9 +46,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     : requiredInteger('TELEGRAM_INTERACTIONS_DEFAULT_THREAD_ID', env.TELEGRAM_INTERACTIONS_DEFAULT_THREAD_ID, 1);
   const defaultAllowedUserId = requiredInteger('TELEGRAM_INTERACTIONS_DEFAULT_OPERATOR_USER_ID', env.TELEGRAM_INTERACTIONS_DEFAULT_OPERATOR_USER_ID, 1);
   return {
-    databasePath,
-    socketPath,
-    resultEventsSocketPath,
+    databasePath: socketPaths.database,
+    socketPath: socketPaths.control,
+    resultEventsSocketPath: socketPaths.events,
     reconciliationIntervalMs: interval(
       'TELEGRAM_INTERACTIONS_RECONCILIATION_INTERVAL_MS',
       env.TELEGRAM_INTERACTIONS_RECONCILIATION_INTERVAL_MS,

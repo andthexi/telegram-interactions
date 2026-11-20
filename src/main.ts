@@ -1,5 +1,5 @@
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Bot } from 'grammy';
 
 import { loadRuntimeConfig } from './config.js';
@@ -8,7 +8,8 @@ import { GrammyTransport } from './telegram.js';
 import type { RuntimeBot } from './runtime.js';
 
 export async function main(): Promise<void> {
-  const config = loadRuntimeConfig();
+  const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const config = loadRuntimeConfig(process.env, repositoryRoot);
   const bot = new Bot(config.token);
   const application = createInteractionApplication(config, {
     bot: bot as unknown as RuntimeBot,

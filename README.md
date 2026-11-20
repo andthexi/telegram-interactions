@@ -12,15 +12,12 @@ results to their owning workflow. It never invokes an LLM or interprets workflow
 - Node.js 22 or newer
 - npm 10 or newer
 
-Copy `.env.example` to `.env`, then set `TELEGRAM_INTERACTIONS_BOT_TOKEN`,
-`TELEGRAM_INTERACTIONS_DATABASE_PATH`, `TELEGRAM_INTERACTIONS_SOCKET_PATH`,
-`TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET`,
-`TELEGRAM_INTERACTIONS_DEFAULT_CHAT_ID`, and `TELEGRAM_INTERACTIONS_DEFAULT_OPERATOR_USER_ID`.
-`TELEGRAM_INTERACTIONS_DEFAULT_THREAD_ID` is optional. Runtime settings are
-supplied through the environment, so the repository contains no machine-specific database or socket
-locations. For a user service, `${XDG_RUNTIME_DIR}` is a suitable base directory.
+1. Clone this repository and run `npm install`.
+2. Copy `.env.example` to `.env` and configure the Bot token, local database, two sockets, and default destination/operator.
+3. Configure the same control/result socket locations in `job-search-reports/.env` using `JOBSEARCH_INTERACTIONS_SOCKET` and `JOBSEARCH_INTERACTION_EVENTS_SOCKET`.
+4. Run `npm run check`, then run the standalone app with `npm start`.
 
-```bash
+- `node --import tsx ./src/main.ts` or compiled `node dist/main.js` constructs and runs the live grammY bot only as the executable entry point; `createInteractionApplication` is the injectable composition root used in tests. No Hermes installation or profile is needed.```bash
 cd /path/to/telegram-interactions
 npm install
 npm run typecheck
@@ -31,8 +28,8 @@ npm run check
 ```
 
 Start the service with `npm start`. Node loads `.env` when it exists via
-`--env-file-if-exists=.env`; an absent `.env` is allowed, but the required environment variables must
-still be supplied by the shell or service manager.
+`--env-file-if-exists=.env`. The app rejects missing settings, so supply the repo-owned
+`.env` or explicitly provide the required values in the process environment.
 
 ## Architecture
 
@@ -62,6 +59,8 @@ intentionally outside this prototype.
 | Path | Responsibility |
 | --- | --- |
 | `src/schemas.ts` | Strict Zod validation for the four versioned primitives and reply text. |
+| `src/config.ts` | Required settings and bounded reconciliation intervals. |
+| `src/socket-paths.ts` | Per-repository resolution of required relative/absolute Unix socket paths. |
 | `src/store.ts` | Single-writer SQLite schema, transactions, idempotency, bindings, exactly-once results, health, retention. |
 | `src/service.ts` | Deterministic `submit`, `poll-results`, `ack-result`, and `heartbeat` dispatcher. |
 | `src/socket-api.ts` | Bounded NDJSON server with owner-only socket permissions. |

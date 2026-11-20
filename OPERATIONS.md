@@ -6,9 +6,7 @@ bot, inspect production databases, change gateways, or install systemd units.
 ## Ownership and trust
 
 - One process owns the writable `InteractionStore`; clients never open its SQLite file.
-- The database path is read from `TELEGRAM_INTERACTIONS_DATABASE_PATH` and the Unix socket path from
-  `TELEGRAM_INTERACTIONS_SOCKET_PATH`; the socket is mode `0600`, and its parent is created mode
-  `0700` when absent.
+- `TELEGRAM_INTERACTIONS_DATABASE_PATH` is resolved relative to the repository root unless absolute. The control and result-event paths come from `TELEGRAM_INTERACTIONS_SOCKET_PATH` and `TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET`; relative socket paths resolve against this repository root. Keep the corresponding Job Search values equal in `job-search-reports/.env`.
 - Reconciliation and delivery intervals are read from the environment, with bounded defaults.
 - Namespace/workflow values are trusted-local routing claims, but every query and acknowledgement
   remains scoped to both values.
