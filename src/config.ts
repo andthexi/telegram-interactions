@@ -26,8 +26,6 @@ export interface DefaultDestination {
 export interface RuntimeConfig {
   databasePath: string;
   socketPath: string;
-  resultEventsSocketPath: string;
-  reconciliationIntervalMs: number;
   deliveryIntervalMs: number;
   token: string;
   defaultDestination: DefaultDestination;
@@ -48,13 +46,6 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env, reposito
   return {
     databasePath: socketPaths.database,
     socketPath: socketPaths.control,
-    resultEventsSocketPath: socketPaths.events,
-    reconciliationIntervalMs: interval(
-      'TELEGRAM_INTERACTIONS_RECONCILIATION_INTERVAL_MS',
-      env.TELEGRAM_INTERACTIONS_RECONCILIATION_INTERVAL_MS,
-      300_000,
-      1_000,
-    ),
     deliveryIntervalMs: interval(
       'TELEGRAM_INTERACTIONS_DELIVERY_INTERVAL_MS',
       env.TELEGRAM_INTERACTIONS_DELIVERY_INTERVAL_MS,

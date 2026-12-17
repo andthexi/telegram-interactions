@@ -3,7 +3,6 @@ import { isAbsolute, resolve } from 'node:path';
 export type SocketPaths = {
   database: string;
   control: string;
-  events: string;
 };
 
 function requiredEnvironment(name: string, value: string | undefined): string {
@@ -22,6 +21,5 @@ export function loadSocketPaths(env: NodeJS.ProcessEnv = process.env, cwd = proc
   return {
     database: applicationPath('TELEGRAM_INTERACTIONS_DATABASE_PATH', env.TELEGRAM_INTERACTIONS_DATABASE_PATH, cwd),
     control: applicationPath('TELEGRAM_INTERACTIONS_SOCKET_PATH', env.TELEGRAM_INTERACTIONS_SOCKET_PATH, cwd),
-    events: applicationPath('TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET', env.TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET, cwd),
   };
 }

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { InlineKeyboard } from 'grammy';
+import { GrammyError, InlineKeyboard } from 'grammy';
 import type { Api } from 'grammy';
 
 import { validateSchema } from './schemas.js';
@@ -14,6 +14,7 @@ import type {
   ChoiceWithOptionalReplySchema,
   ReplyTextSchema,
 } from './schemas.js';
+import { ReceiptPersistenceFailure } from './store.js';
 import type { ActionBinding, InteractionStore } from './store.js';
 
 export interface InlineButton {
@@ -46,6 +47,35 @@ export interface ActionSpec {
   value: unknown;
 }
 
+interface SingleChoiceDescriptor {
+  key: string;
+  label: string;
+  binding: ActionSpec;
+}
+
+function notificationChoices(schema: NotificationSchema): SingleChoiceDescriptor[] {
+  return [{ key: 'ack', label: schema.acknowledgeLabel, binding: { action: 'acknowledge', value: true } }];
+}
+
+function optionChoices(options: readonly { value: string; label: string }[]): SingleChoiceDescriptor[] {
+  return options.map((option) => ({
+    key: `choose:${option.value}`,
+    label: option.label,
+    binding: { action: 'choose', value: option.value },
+  }));
+}
+
+function actionsForChoices(choices: readonly SingleChoiceDescriptor[]): Record<string, ActionSpec> {
+  return Object.fromEntries(choices.map(({ key, binding }) => [key, binding]));
+}
+
+function buttonsForChoices(
+  choices: readonly SingleChoiceDescriptor[],
+  callbackTokens: Record<string, string>,
+): InlineButton[][] {
+  return choices.map(({ key, label }) => [{ label, callbackData: callbackTokens[key] as string }]);
+}
+
 export class TelegramDeliveryError extends Error {
   readonly code: string;
   readonly uncertain: boolean;
@@ -65,6 +95,20 @@ export class DeliveryFailed extends Error {
   }
 }
 
+export class RecordedDeliveryOutcome extends DeliveryFailed {
+  constructor(readonly state: 'delivery_uncertain' | 'failed', message: string) {
+    super(message);
+    this.name = 'RecordedDeliveryOutcome';
+  }
+}
+
+export class PendingReceiptPersistenceError extends Error {
+  constructor(interactionId: string, options: { cause: unknown }) {
+    super(`confirmed delivery receipt remains pending persistence: ${interactionId}`, options);
+    this.name = 'PendingReceiptPersistenceError';
+  }
+}
+
 export function interactionActions(
   kind: InteractionKind,
   schema: unknown,
@@ -75,14 +119,9 @@ export function interactionActions(
     case 'notice':
       return {};
     case 'notification':
-      return { ack: { action: 'acknowledge', value: true } };
+      return actionsForChoices(notificationChoices(validated as NotificationSchema));
     case 'single_enum':
-      return Object.fromEntries(
-        (validated as SingleEnumSchema).options.map((option) => [
-          `choose:${option.value}`,
-          { action: 'choose', value: option.value },
-        ]),
-      );
+      return actionsForChoices(optionChoices((validated as SingleEnumSchema).options));
     case 'multi_enum_object': {
       const multi = validated as MultiEnumSchema;
       const nextField = multi.fields.find((field) => !(field.name in progress));
@@ -104,7 +143,7 @@ export function interactionActions(
     case 'choice_with_optional_reply': {
       const mixed = validated as ChoiceWithOptionalReplySchema;
       if (progress.phase === 'awaiting_reply') return {};
-      return Object.fromEntries(mixed.options.map((option) => [`choose:${option.value}`, { action: 'choose', value: option.value }]));
+      return actionsForChoices(optionChoices(mixed.options));
     }
   }
 }
@@ -136,19 +175,12 @@ export class TelegramRenderer {
         break;
       case 'notification': {
         const notification = validated as NotificationSchema;
-        buttons.push([{ label: notification.acknowledgeLabel, callbackData: callbackTokens.ack as string }]);
+        buttons.push(...buttonsForChoices(notificationChoices(notification), callbackTokens));
         break;
       }
       case 'single_enum': {
         const single = validated as SingleEnumSchema;
-        for (const option of single.options) {
-          buttons.push([
-            {
-              label: option.label,
-              callbackData: callbackTokens[`choose:${option.value}`] as string,
-            },
-          ]);
-        }
+        buttons.push(...buttonsForChoices(optionChoices(single.options), callbackTokens));
         break;
       }
       case 'multi_enum_object': {
@@ -186,9 +218,7 @@ export class TelegramRenderer {
         if (progress.phase === 'awaiting_reply') {
           text += `\n\n${mixed.reply.submitLabel}: send a direct reply to this message (${mixed.reply.minLength}-${mixed.reply.maxLength} characters).`;
         } else {
-          for (const option of mixed.options) {
-            buttons.push([{ label: option.label, callbackData: callbackTokens[`choose:${option.value}`] as string }]);
-          }
+          buttons.push(...buttonsForChoices(optionChoices(mixed.options), callbackTokens));
         }
         break;
       }
@@ -202,6 +232,11 @@ export class TelegramDelivery {
   private readonly sleep: (milliseconds: number) => Promise<unknown>;
   private readonly backoffMilliseconds: number;
   private readonly tokenFactory: () => string;
+  private readonly activeDeliveries = new Set<string>();
+  private readonly pendingReceipts = new Map<
+    string,
+    { sent: SentMessage; receipt: SentMessage & { bindings: Record<string, ActionBinding> } }
+  >();
 
   constructor(
     private readonly store: InteractionStore,
@@ -218,6 +253,35 @@ export class TelegramDelivery {
   }
 
   async deliver(interactionId: string): Promise<SentMessage> {
+    if (this.activeDeliveries.has(interactionId)) throw new DeliveryFailed('delivery already active for interaction');
+    this.activeDeliveries.add(interactionId);
+    try {
+      return await this.deliverAdmitted(interactionId);
+    } finally {
+      this.activeDeliveries.delete(interactionId);
+    }
+  }
+
+  retryPendingReceiptPersistence(): void {
+    let firstFailure: PendingReceiptPersistenceError | undefined;
+    for (const [interactionId, pending] of this.pendingReceipts) {
+      try {
+        this.persistConfirmedReceipt(interactionId, pending);
+      } catch (error) {
+        if (!(error instanceof PendingReceiptPersistenceError)) throw error;
+        firstFailure ??= error;
+      }
+    }
+    if (firstFailure !== undefined) throw firstFailure;
+  }
+
+  private async deliverAdmitted(interactionId: string): Promise<SentMessage> {
+    const pending = this.pendingReceipts.get(interactionId);
+    if (pending !== undefined) {
+      this.persistConfirmedReceipt(interactionId, pending);
+      return pending.sent;
+    }
+
     const interaction = this.store.getInteraction(interactionId);
     const actions = interactionActions(interaction.kind, interaction.schema, interaction.progress);
     const tokens = Object.fromEntries(Object.keys(actions).map((key) => [key, this.tokenFactory()]));
@@ -226,28 +290,66 @@ export class TelegramDelivery {
       Object.entries(actions).map(([key, action]) => [tokens[key] as string, action satisfies ActionBinding]),
     );
 
-    const maxAttempts = interaction.kind === 'notice' ? 1 : 3;
+    const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (!this.store.beginDelivery(interactionId)) throw new DeliveryFailed('delivery admission refused');
+      let sent: SentMessage;
       try {
-        const sent = await this.transport.sendMessage({
+        sent = await this.transport.sendMessage({
           chatId: interaction.destination.chatId,
           threadId: interaction.destination.threadId ?? null,
           text: card.text,
           buttons: card.buttons,
         });
-        this.store.recordDeliverySuccess(interactionId, { ...sent, bindings });
-        return sent;
       } catch (error) {
-        if (!(error instanceof TelegramDeliveryError)) throw error;
-        this.store.recordDeliveryAttempt(interactionId, error.uncertain ? 'uncertain' : 'failed', error.code);
-        if (error.uncertain) throw new DeliveryFailed(`delivery outcome is ambiguous: ${error.code}`);
+        const deliveryError = error instanceof TelegramDeliveryError
+          ? error
+          : new TelegramDeliveryError('telegram_transport_unknown', { uncertain: true, cause: error });
+        this.store.recordDeliveryAttempt(
+          interactionId,
+          deliveryError.uncertain ? 'uncertain' : 'failed',
+          deliveryError.code,
+          {
+            admitted: true,
+            exhausted: !deliveryError.uncertain && attempt === maxAttempts,
+          },
+        );
+        if (deliveryError.uncertain) {
+          throw new RecordedDeliveryOutcome('delivery_uncertain', `delivery outcome is ambiguous: ${deliveryError.code}`);
+        }
         if (attempt === maxAttempts) {
-          throw new DeliveryFailed(`delivery failed after 3 attempts: ${error.code}`);
+          throw new RecordedDeliveryOutcome('failed', `delivery failed after 3 attempts: ${deliveryError.code}`);
         }
         await this.sleep(this.backoffMilliseconds * 2 ** (attempt - 1));
+        continue;
       }
+
+      const receipt = { ...sent, bindings };
+      const pendingReceipt = { sent, receipt };
+      this.pendingReceipts.set(interactionId, pendingReceipt);
+      this.persistConfirmedReceipt(interactionId, pendingReceipt);
+      return sent;
     }
     throw new DeliveryFailed('delivery failed after bounded retry loop');
+  }
+
+  private persistConfirmedReceipt(
+    interactionId: string,
+    pending: { sent: SentMessage; receipt: SentMessage & { bindings: Record<string, ActionBinding> } },
+  ): void {
+    try {
+      this.store.recordDeliverySuccess(interactionId, pending.receipt);
+    } catch (cause) {
+      let state;
+      try {
+        state = this.store.getInteraction(interactionId).state;
+      } catch (readbackError) {
+        throw new AggregateError([cause, readbackError], 'receipt persistence failed and its state could not be read back', { cause });
+      }
+      if (state !== 'delivery_uncertain' || !(cause instanceof ReceiptPersistenceFailure)) throw cause;
+      throw new PendingReceiptPersistenceError(interactionId, { cause });
+    }
+    this.pendingReceipts.delete(interactionId);
   }
 }
 
@@ -277,7 +379,10 @@ export class GrammyTransport implements TelegramTransport {
         threadId: 'message_thread_id' in message ? (message.message_thread_id ?? input.threadId) : input.threadId,
       };
     } catch (error) {
-      throw new TelegramDeliveryError('telegram_api_error', { uncertain: true, cause: error });
+      if (error instanceof GrammyError && Number.isInteger(error.error_code) && error.error_code >= 400 && error.error_code < 500) {
+        throw new TelegramDeliveryError('telegram_api_rejected', { cause: error });
+      }
+      throw new TelegramDeliveryError('telegram_transport_uncertain', { uncertain: true, cause: error });
     }
   }
 }

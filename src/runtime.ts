@@ -1,12 +1,14 @@
-import { InlineKeyboard } from 'grammy';
+import { GrammyError, HttpError, InlineKeyboard } from 'grammy';
 
 import type { ResultLifecycle } from './lifecycle.js';
 import type { InteractionService } from './service.js';
-import type { InteractionStore } from './store.js';
+import type { InteractionStore, PendingDeliverySelection } from './store.js';
+import { PendingReceiptPersistenceError, RecordedDeliveryOutcome } from './telegram.js';
 import type { TelegramDelivery } from './telegram.js';
 import type { RenderedMessage } from './telegram.js';
 import { UnixSocketServer } from './socket-api.js';
-import type { ResultEventServer, ResultReadyInput } from './result-events.js';
+import { SchemaValidationError } from './schemas.js';
+import { StaleCallback, UnauthorizedContext } from './store.js';
 
 type CallbackApi = {
   answerCallbackQuery: (id: string, options?: { text?: string }) => Promise<unknown>;
@@ -50,96 +52,270 @@ export interface InteractionRuntimeOptions {
   lifecycle: ResultLifecycle;
   delivery: TelegramDelivery;
   socketPath: string;
-  resultEventsSocketPath: string;
-  resultEvents: Pick<ResultEventServer, 'start' | 'stop' | 'emitResultReady'>;
   deliveryIntervalMs: number;
 }
 
 export class InteractionRuntime {
   private readonly socket: UnixSocketServer;
+  readonly finished: Promise<void>;
+  private resolveFinished!: () => void;
+  private rejectFinished!: (error: unknown) => void;
+  private finishedSettled = false;
   private deliveryTimer: NodeJS.Timeout | undefined;
   private started = false;
-  private deliveryInProgress = false;
+  private stopping = false;
+  private botStartInvoked = false;
+  private initialization: Promise<void> | undefined;
+  private shutdown: Promise<void> | undefined;
+  private activeDelivery: Promise<void> | undefined;
+  private deliveryRequested = false;
+  private readonly pendingResends = new Map<string, PendingDeliverySelection>();
 
   constructor(private readonly options: InteractionRuntimeOptions) {
     this.socket = new UnixSocketServer(options.socketPath, options.service.handle);
+    this.finished = new Promise<void>((resolve, reject) => {
+      this.resolveFinished = resolve;
+      this.rejectFinished = reject;
+    });
+    void this.finished.catch(() => undefined);
   }
 
   async start(): Promise<void> {
-    if (this.started) throw new Error('runtime is already started');
-    this.options.bot.on('callback_query:data', (context) => this.handleCallback(context));
-    this.options.bot.on('message:text', (context) => this.handleMessage(context));
-    await this.socket.start();
-    await this.options.resultEvents.start();
-    this.started = true;
-    await this.deliverPending();
-    this.deliveryTimer = setInterval(() => {
-      void this.deliverPending();
-    }, this.options.deliveryIntervalMs);
-    void this.options.bot.start().catch(() => {
-      // The supervisor owns restart policy; runtime shutdown remains explicit.
-    });
-  }
-
-  async deliverPending(): Promise<void> {
-    if (this.deliveryInProgress) return;
-    this.deliveryInProgress = true;
+    if (this.started || this.initialization !== undefined || this.stopping) throw new Error('runtime cannot be started in its current state');
+    this.options.bot.on('callback_query:data', (context) => this.runHandler(() => this.handleCallback(context)));
+    this.options.bot.on('message:text', (context) => this.runHandler(() => this.handleMessage(context)));
+    this.initialization = this.initialize();
     try {
-      for (const interaction of this.options.store.listPendingDelivery()) {
-        try {
-          await this.options.delivery.deliver(interaction.interactionId);
-        } catch {
-          // TelegramDelivery records bounded delivery attempts; reconciliation retries later.
-        }
+      await this.initialization;
+    } catch (error) {
+      this.fail(error);
+      try {
+        await this.stop();
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'runtime startup failed and cleanup also failed', { cause: error });
       }
-    } finally {
-      this.deliveryInProgress = false;
+      throw error;
     }
   }
 
-  async stop(): Promise<void> {
+  deliverPending(): Promise<void> {
+    this.deliveryRequested = true;
+    return this.ensureDeliveryPump();
+  }
+
+  private ensureDeliveryPump(): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    if (this.activeDelivery !== undefined) return this.activeDelivery;
+    const pump = this.runDeliveryPump();
+    this.activeDelivery = pump.finally(() => {
+      this.activeDelivery = undefined;
+      if (!this.stopping && (this.deliveryRequested || this.pendingResends.size > 0)) {
+        void this.ensureDeliveryPump().catch((error: unknown) => this.fail(error));
+      }
+    });
+    return this.activeDelivery;
+  }
+
+  private async runDeliveryPump(): Promise<void> {
+    try {
+      let retryConfirmedReceipts = true;
+      while (!this.shouldStop()) {
+        this.deliveryRequested = false;
+        if (retryConfirmedReceipts) {
+          try {
+            this.options.delivery.retryPendingReceiptPersistence();
+          } catch (error) {
+            if (!(error instanceof PendingReceiptPersistenceError)) throw error;
+          }
+        }
+        retryConfirmedReceipts = true;
+
+        const pending = this.options.store.listPendingDelivery();
+        let pendingFailure: Error | undefined;
+        for (const interaction of pending) {
+          if (this.shouldStop()) break;
+          try {
+            await this.options.delivery.deliver(interaction.interactionId);
+          } catch (error) {
+            if (error instanceof PendingReceiptPersistenceError) continue;
+            if (error instanceof RecordedDeliveryOutcome) continue;
+            pendingFailure = error instanceof Error ? error : new Error('delivery pump failed', { cause: error });
+            break;
+          }
+        }
+
+        if (pendingFailure !== undefined) throw pendingFailure;
+        const remaining = this.options.store.listPendingDelivery();
+        if (remaining.length > 0) {
+          retryConfirmedReceipts = false;
+          continue;
+        }
+
+        const nextResend = this.shouldStop() ? { done: true as const } : this.pendingResends.values().next();
+        if (!nextResend.done) {
+          const selection = nextResend.value;
+          const interaction = selection.interaction;
+          this.pendingResends.delete(interaction.interactionId);
+          if (selection.replaceDelivered && this.options.store.requeueDeliveredForContext(
+            interaction.interactionId,
+            interaction.destination.chatId,
+            interaction.destination.threadId ?? null,
+            interaction.allowedUserId,
+          )) {
+            try {
+              await this.options.delivery.deliver(interaction.interactionId);
+            } catch (error) {
+              if (!(error instanceof PendingReceiptPersistenceError) && !(error instanceof RecordedDeliveryOutcome)) {
+                throw error;
+              }
+            }
+          }
+          continue;
+        }
+        return;
+      }
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    }
+  }
+
+  stop(): Promise<void> {
+    if (this.shutdown !== undefined) return this.shutdown;
+    this.stopping = true;
     if (this.deliveryTimer !== undefined) {
       clearInterval(this.deliveryTimer);
       this.deliveryTimer = undefined;
     }
-    if (!this.started) return;
-    await this.options.bot.stop();
-    await this.options.resultEvents.stop();
-    await this.socket.stop();
+    this.shutdown = this.stopResources();
+    return this.shutdown;
+  }
+
+  private async initialize(): Promise<void> {
+    await this.socket.start();
+    if (this.shouldStop()) return;
+    this.started = true;
+    await this.deliverPending();
+    if (this.shouldStop()) return;
+    this.deliveryTimer = setInterval(() => {
+      void this.deliverPending().catch((error: unknown) => this.fail(error));
+    }, this.options.deliveryIntervalMs);
+    this.botStartInvoked = true;
+    void this.options.bot.start().then(
+      () => {
+        if (!this.shouldStop()) this.fail(new Error('Telegram polling stopped unexpectedly'));
+      },
+      (error: unknown) => { if (!this.shouldStop()) this.fail(error); },
+    );
+  }
+
+  private shouldStop(): boolean {
+    return this.stopping;
+  }
+
+  private fail(error: unknown): void {
+    if (this.finishedSettled) return;
+    this.finishedSettled = true;
+    this.rejectFinished(error);
+  }
+
+  private async runHandler(handler: () => Promise<void>): Promise<void> {
+    try {
+      await handler();
+    } catch (error) {
+      this.fail(error);
+      throw error;
+    }
+  }
+
+  private async stopResources(): Promise<void> {
+    if (this.initialization !== undefined) {
+      try {
+        await this.initialization;
+      } catch {
+        await Promise.resolve();
+      }
+    }
+    const failures: unknown[] = [];
+    if (this.activeDelivery !== undefined) {
+      try {
+        await this.activeDelivery;
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    const stop = async (operation: () => Promise<void>): Promise<void> => {
+      try {
+        await operation();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    if (this.botStartInvoked) {
+      await stop(() => this.options.bot.stop());
+      this.botStartInvoked = false;
+    }
+    await stop(() => this.socket.stop());
     this.started = false;
+    if (!this.finishedSettled) {
+      this.finishedSettled = true;
+      if (failures.length === 0) this.resolveFinished();
+      else if (failures.length === 1) this.rejectFinished(failures[0]);
+      else this.rejectFinished(new AggregateError(failures, 'runtime shutdown failed'));
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'runtime shutdown failed');
   }
 
   private async handleCallback(context: RuntimeContext): Promise<void> {
     const callback = context.callbackQuery;
     if (callback === undefined) return;
+    const message = callback.message;
+    const userId = callback.from?.id;
+    if (
+      typeof callback.id !== 'string' || typeof callback.data !== 'string' || message === undefined ||
+      typeof message.chat.id !== 'number' || typeof message.message_id !== 'number' || typeof userId !== 'number'
+    ) {
+      if (typeof callback.id === 'string') await this.answerCallbackBestEffort(callback.id, 'This interaction is no longer active.');
+      return;
+    }
+
+    let outcome;
     try {
-      const message = callback.message;
-      const userId = callback.from?.id;
-      if (callback.data === undefined || message === undefined || userId === undefined) {
-        throw new Error('callback context is incomplete');
-      }
-      const outcome = this.options.lifecycle.handleCallback({
+      outcome = this.options.lifecycle.handleCallback({
         token: callback.data,
         userId,
         chatId: message.chat.id,
         threadId: message.message_thread_id ?? null,
       });
-      if (outcome.resolved) this.emitResultReadyBestEffort(outcome.interactionId);
+    } catch (error) {
+      if (error instanceof StaleCallback || error instanceof UnauthorizedContext) {
+        await this.answerCallbackBestEffort(callback.id, 'This interaction is no longer active.');
+        return;
+      }
+      throw error;
+    }
+
+    const postDecisionFailures: unknown[] = [];
+    try {
       if (outcome.card !== null) {
         await this.editCard(message.chat.id, message.message_id, outcome.card);
       } else {
-        await this.options.bot.api.editMessageReplyMarkup(message.chat.id, message.message_id, {
+        await this.bestEffortTelegram(() => this.options.bot.api.editMessageReplyMarkup(message.chat.id, message.message_id, {
           reply_markup: { inline_keyboard: [] },
-        });
+        }));
       }
-      try {
-        await contextAnswer(this.options.bot.api, callback.id);
-      } catch {
-        // Telegram callback acknowledgements can expire after the decision is committed.
-        // The durable result and keyboard update remain authoritative.
-      }
-    } catch {
-      await contextAnswer(this.options.bot.api, callback.id, 'This interaction is no longer active.');
+    } catch (error) {
+      postDecisionFailures.push(error);
+    }
+    try {
+      await this.answerCallbackBestEffort(callback.id);
+    } catch (error) {
+      postDecisionFailures.push(error);
+    }
+    if (postDecisionFailures.length === 1) throw postDecisionFailures[0];
+    if (postDecisionFailures.length > 1) {
+      throw new AggregateError(postDecisionFailures, 'post-decision callback work failed', { cause: postDecisionFailures[0] });
     }
   }
 
@@ -147,54 +323,42 @@ export class InteractionRuntime {
     const message = context.message;
     if (message?.from === undefined || message.text === undefined) return;
     if (/^\/pending(?:@[^\s]+)?$/u.test(message.text.trim())) {
-      const interactions = this.options.store.requeueUnansweredForContext(
+      const interactions = this.options.store.selectPendingForContext(
         message.chat.id,
         message.message_thread_id ?? null,
         message.from.id,
       );
-      for (const interaction of interactions) {
-        try {
-          await this.options.delivery.deliver(interaction.interactionId);
-        } catch {
-          // Delivery failure is persisted and retried by the normal reconciliation loop.
+      for (const selection of interactions) {
+        if (!this.pendingResends.has(selection.interaction.interactionId)) {
+          this.pendingResends.set(selection.interaction.interactionId, selection);
         }
       }
-      await this.options.bot.api.sendMessage(
+      if (interactions.length > 0) this.deliveryRequested = true;
+      if (interactions.length > 0) {
+        void this.ensureDeliveryPump().catch((error: unknown) => this.fail(error));
+      }
+      await this.bestEffortTelegram(() => this.options.bot.api.sendMessage(
         message.chat.id,
-        interactions.length === 0 ? 'No unanswered interactions.' : `Resent ${interactions.length} unanswered interaction${interactions.length === 1 ? '' : 's'}.`,
+        interactions.length === 0 ? 'No unanswered interactions.' : 'Pending interaction check complete.',
         message.message_thread_id === undefined ? undefined : { message_thread_id: message.message_thread_id },
-      );
+      ));
       return;
     }
     if (message.reply_to_message === undefined) return;
     try {
-      const outcome = this.options.lifecycle.handleReply({
+      this.options.lifecycle.handleReply({
         userId: message.from.id,
         chatId: message.chat.id,
         threadId: message.message_thread_id ?? null,
         replyToMessageId: message.reply_to_message.message_id,
         text: message.text,
       });
-      if (outcome?.resolved) this.emitResultReadyBestEffort(outcome.interactionId);
-    } catch {
-      // Invalid or unauthorized replies are ignored; the persisted interaction remains unchanged.
+    } catch (error) {
+      if (error instanceof StaleCallback || error instanceof UnauthorizedContext || error instanceof SchemaValidationError) return;
+      throw error;
     }
   }
 
-  private emitResultReadyBestEffort(interactionId: string): void {
-    try {
-      const interaction = this.options.store.getInteraction(interactionId);
-      const event: ResultReadyInput = {
-        namespace: interaction.namespace,
-        workflow: interaction.workflow,
-        interactionId,
-        revision: interaction.revision,
-      };
-      this.options.resultEvents.emitResultReady(event);
-    } catch {
-      this.options.store.recordHealthEvent('result_event_delivery_failed', { interactionId });
-    }
-  }
 
   private async editCard(chatId: number, messageId: number, card: RenderedMessage): Promise<void> {
     const keyboard = new InlineKeyboard();
@@ -202,9 +366,21 @@ export class InteractionRuntime {
       for (const button of row) keyboard.text(button.label, button.callbackData);
       keyboard.row();
     }
-    await this.options.bot.api.editMessageText(chatId, messageId, card.text, {
+    await this.bestEffortTelegram(() => this.options.bot.api.editMessageText(chatId, messageId, card.text, {
       reply_markup: card.buttons.length === 0 ? { inline_keyboard: [] } : keyboard,
-    });
+    }));
+  }
+
+  private async answerCallbackBestEffort(id: string, text?: string): Promise<void> {
+    await this.bestEffortTelegram(() => contextAnswer(this.options.bot.api, id, text));
+  }
+
+  private async bestEffortTelegram(operation: () => Promise<unknown>): Promise<void> {
+    try {
+      await operation();
+    } catch (error) {
+      if (!(error instanceof GrammyError) && !(error instanceof HttpError)) throw error;
+    }
   }
 }
 
