@@ -6,8 +6,12 @@ bot, inspect production databases, change gateways, or install systemd units.
 ## Ownership and trust
 
 - One process owns the writable `InteractionStore`; clients never open its SQLite file.
-- `TELEGRAM_INTERACTIONS_DATABASE_PATH` is resolved relative to the repository root unless absolute. The control and result-event paths come from `TELEGRAM_INTERACTIONS_SOCKET_PATH` and `TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET`; relative socket paths resolve against this repository root. Keep the corresponding Job Search values equal in `job-search-reports/.env`.
-- Reconciliation and delivery intervals are read from the environment, with bounded defaults.
+- `TELEGRAM_INTERACTIONS_DATABASE_PATH` and `TELEGRAM_INTERACTIONS_SOCKET_PATH` are resolved
+  relative to the repository root unless absolute. The single control socket carries `submit`,
+  `lookup`, `poll-results`, `ack-result`, and `heartbeat`.
+- There is no result-event subscription socket; clients poll the authoritative results API and
+  acknowledge only after their own durable commit.
+- `TELEGRAM_INTERACTIONS_DELIVERY_INTERVAL_MS` controls the bounded runtime delivery pump interval.
 - Namespace/workflow values are trusted-local routing claims, but every query and acknowledgement
   remains scoped to both values.
 - Telegram authorization is separate: inbound actions must match the active opaque token,
@@ -20,17 +24,7 @@ One JSON object is read and one JSON object is written per line. The default max
 64 KiB. Invalid JSON, oversized frames, unsupported operations, malformed schemas, stale
 revisions, and illegal transitions return deterministic error objects.
 
-## Result-ready event socket
-
-`TELEGRAM_INTERACTIONS_RESULT_EVENTS_SOCKET` exposes a separate owner-only NDJSON subscription
-socket. A consumer subscribes to one namespace/workflow with
-`{"op":"subscribe","namespace":"jobsearch","workflow":"job-search","eventTypes":["interaction.result_ready"]}`.
-After a result transaction commits, the service attempts a metadata-only event containing event ID,
-timestamp, scope, interaction ID, and revision. Events are best-effort wake hints: they may be lost,
-duplicated, or reordered. Consumers must poll the authoritative result API and acknowledge only after
-their own durable commit. A slow or disconnected subscriber never blocks or rolls back result creation.
-
-### Submit
+### Submit and service acceptance
 
 ```json
 {"op":"submit","namespace":"jobsearch","workflow":"job-search","request":{"idempotencyKey":"packet-17-r1","type":"notification","schema":{"schemaVersion":1,"revision":1,"title":"Review","body":"Review the bounded request.","effect":"Acknowledges the request.","acknowledgeLabel":"Acknowledge"}}}
@@ -39,6 +33,19 @@ their own durable commit. A slow or disconnected subscriber never blocks or roll
 ```json
 {"ok":true,"interactionId":"<uuid>","state":"queued","revision":1}
 ```
+
+A successful submit response means the service accepted and stored the interaction. It does not
+mean Telegram delivered a message or a human responded. `notice` is presented without response
+controls and does not create a human result.
+
+### Lookup
+
+```json
+{"op":"lookup","namespace":"jobsearch","workflow":"job-search","idempotencyKey":"packet-17-r1"}
+```
+
+Lookup returns whether the scoped idempotency key exists and, if so, its interaction ID, state, and
+revision.
 
 ### Poll unacknowledged results
 
@@ -56,8 +63,9 @@ their own durable commit. A slow or disconnected subscriber never blocks or roll
 {"op":"ack-result","namespace":"jobsearch","workflow":"job-search","interactionId":"<uuid>","revision":1}
 ```
 
-Acknowledgement is idempotent. A client must commit its workflow ledger and wake marker before
-acknowledging; otherwise it can lose its own retry signal.
+Acknowledgement is idempotent. A client must durably commit its workflow ledger and wake marker
+before acknowledging; otherwise it can lose its own retry signal. Polling is at-least-once until the
+workflow acknowledges.
 
 `destination` and `allowedUserId` are optional submit request fields. When omitted, the service uses
 `TELEGRAM_INTERACTIONS_DEFAULT_CHAT_ID`, optional `TELEGRAM_INTERACTIONS_DEFAULT_THREAD_ID`, and
@@ -71,11 +79,12 @@ acknowledging; otherwise it can lose its own retry signal.
 
 This writes a bounded health event. It never contacts Telegram or restarts a gateway.
 
-## Four schema primitives
+## Six interaction kinds
 
-All primitives require `schemaVersion: 1`, positive `revision`, title, body, and human-readable
-effect. Objects are strict: unknown fields (including private evidence blobs) are rejected.
+All kinds require `schemaVersion: 1`, positive `revision`, title, body, and human-readable effect.
+Objects are strict: unknown fields (including private evidence blobs) are rejected.
 
+- `notice`: informational presentation without response controls or a human result.
 - `notification`: one acknowledgement button.
 - `single_enum`: 1–10 labelled symbolic choices.
 - `multi_enum_object`: 1–8 enum fields, rendered one at a time, then review/confirm or restart.
@@ -95,40 +104,30 @@ The central store enables foreign keys, WAL, and a 10-second busy timeout. Table
 - `delivery_attempts`: ordered `succeeded`, `failed`, or `uncertain` attempts;
 - `callback_bindings`: opaque revision-bound actions, active until consumed/superseded;
 - `results`: a unique row per interaction plus workflow acknowledgement time;
-- `health_events`: bounded heartbeat, outage, retry, restart-attempt, and recovery records.
+- `health_events`: bounded heartbeat and delivery health records.
 
 Result creation, interaction transition to `answered`, and callback invalidation happen in one
 immediate transaction. The unique result constraint is the final exactly-once guard. Polling is
 at-least-once until the workflow acknowledges.
 
-## Delivery, reconciliation, health, and recovery
+## Delivery, serialized sender, and uncertainty
 
-`TelegramDelivery` renders once, attempts at most three sends with bounded exponential backoff,
-and persists the Telegram binding only after a confirmed send. Confirmed failures remain queued;
-ambiguous transport failures mark `delivery_uncertain` for explicit reconciliation.
+The runtime owns one serialized delivery pump and the essential Telegram polling process. An
+unexpected poller exit or failure rejects application completion; the executable main path exits
+nonzero after cleanup. Each new send is admitted before transport and attempts at most three times
+for definite failures. Exhausted definite failures are recorded as `failed`. Ambiguous transport
+failure is held as `delivery_uncertain`
+and excluded from automatic pending delivery; do not resend it blindly because a Telegram message
+may already exist. `/pending` requests a scoped replacement of eligible unanswered response cards.
 
-Each `Reconciler.runOnce`:
-
-1. records a heartbeat;
-2. opens one outage record when Telegram is unavailable;
-3. optionally invokes an injected **service-only** restart callback once per outage;
-4. retries queued/uncertain deliveries when connected;
-5. records bounded retry failures; and
-6. emits one delayed recovery notice after reconnect.
-
-There is deliberately no gateway-restart method. The restart callback is an abstraction for a
-future reviewed supervisor integration, not a shell command in this codebase.
-
-## Seven-day cleanup
-
-`Reconciler.cleanup()` defaults to seven days. It deletes only interactions that are:
-
-- in `answered` state;
-- at least seven days past `answered_at`; and
-- acknowledged by the owning workflow.
-
-Foreign-key cascades then remove that interaction's attempts, bindings, and result. Unresolved,
-uncertain, failed, recent, or unacknowledged records remain.
+After Telegram confirms a send, the receipt and callback bindings are persisted together. If that
+receipt write fails, the sender retains the confirmed receipt in-process; a later pump pass can retry
+the database write without sending again. This recovery is process-local and is not guaranteed after
+process restart. Store cleanup selectors and deletion are explicit APIs only; runtime does not schedule
+automatic retention or deletion. Callback/reply lifecycle state and results are committed before
+Telegram presentation. External card edits and callback acknowledgements are best-effort; a committed
+result remains authoritative even if its UI update fails. A successful `notice` delivery is not a
+human result.
 
 ## Inventory scaffolding
 
@@ -157,9 +156,14 @@ Not present and not performed:
 - live Telegram sends; or
 - LLM calls.
 
-A standalone composition root now exists in `src/application.ts` and `src/main.ts`. `createInteractionApplication(...)` accepts injected bot and transport dependencies for fixture tests; direct process execution is the only path that loads configuration and constructs the real grammY bot. Tests never load live credentials or start Telegram polling.
+A standalone composition root exists in `src/application.ts` and `src/main.ts`.
+`createInteractionApplication(...)` accepts injected bot and transport dependencies for fixture
+tests; direct process execution is the only path that loads configuration and constructs the real
+grammY bot. Tests never load live credentials or start Telegram polling.
 
-A static, unenabled unit and deployment contract are present under `deploy/`. They define private runtime permissions, bounded restart/shutdown behavior, explicit config selection, and sole-poller ownership. Installing, enabling, or starting the unit remains a separate cutover action.
+A static, unenabled unit and deployment contract are present under `deploy/`. They define private
+runtime permissions, bounded restart/shutdown behavior, explicit config selection, and sole-poller
+ownership. Installing, enabling, or starting the unit remains a separate cutover action.
 
 ## Safe developer checks
 

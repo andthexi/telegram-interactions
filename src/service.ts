@@ -4,6 +4,7 @@ import { StoreError } from './store.js';
 import type { Destination, InteractionStore, SubmissionRequest } from './store.js';
 
 const scopePattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const maxResultResponseBytes = 65_536;
 const supportedKinds = new Set<InteractionKind>([
   'notice',
   'notification',
@@ -98,15 +99,25 @@ export class InteractionService {
     if (!Number.isInteger(limit) || typeof limit !== 'number' || limit < 1 || limit > 100) {
       throw new RequestError('invalid_request', 'limit must be an integer from 1 to 100');
     }
-    return {
-      ok: true,
-      results: this.store.pollResults(namespace, workflow, limit).map((result) => ({
+    const results: Array<Record<string, unknown>> = [];
+    for (const result of this.store.pollResults(namespace, workflow, limit)) {
+      const candidate = {
         interactionId: result.interactionId,
         revision: result.revision,
         result: result.result,
         recordedAt: result.recordedAt,
-      })),
-    };
+      };
+      const response = { ok: true, results: [...results, candidate] };
+      const responseBytes = Buffer.byteLength(JSON.stringify(response), 'utf8') + 1;
+      if (responseBytes > maxResultResponseBytes) {
+        if (results.length === 0) {
+          throw new RequestError('result_too_large', 'a single result exceeds the maximum poll response size');
+        }
+        break;
+      }
+      results.push(candidate);
+    }
+    return { ok: true, results };
   }
 
   private ackResult(message: Record<string, unknown>): ServiceResponse {

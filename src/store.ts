@@ -42,6 +42,11 @@ export interface InteractionRecord {
   answeredAt: string | null;
 }
 
+export interface PendingDeliverySelection {
+  interaction: InteractionRecord;
+  replaceDelivered: boolean;
+}
+
 export interface ResultRecord {
   interactionId: string;
   namespace: string;
@@ -117,6 +122,13 @@ export class StaleCallback extends StoreError {
 
 export class UnauthorizedContext extends StoreError {
   override readonly code = 'unauthorized_context';
+}
+
+export class ReceiptPersistenceFailure extends Error {
+  constructor(options: { cause: unknown }) {
+    super('confirmed receipt persistence was rejected by SQLite', options);
+    this.name = 'ReceiptPersistenceFailure';
+  }
 }
 
 interface InteractionRow {
@@ -396,42 +408,60 @@ export class InteractionStore {
     const rows = this.database
       .prepare(`${interactionSelect}
         WHERE i.state = 'queued'
-          AND (i.kind <> 'notice' OR NOT EXISTS (
-            SELECT 1 FROM delivery_attempts AS attempt WHERE attempt.interaction_id = i.id
-          ))
         ORDER BY i.updated_at, i.id`)
       .all() as InteractionRow[];
     return rows.map((row) => this.mapInteraction(row));
   }
 
-  requeueUnansweredForContext(chatId: number, threadId: number | null, userId: number): InteractionRecord[] {
-    const rows = this.database
-      .prepare(`${interactionSelect} WHERE i.state <> 'answered' ORDER BY i.updated_at, i.id`)
-      .all() as InteractionRow[];
-    const interactions = rows.map((row) => this.mapInteraction(row)).filter(
-      (interaction) =>
-        interaction.allowedUserId === userId &&
-        interaction.destination.chatId === chatId &&
-        (interaction.destination.threadId ?? null) === threadId,
-    );
-    if (interactions.length === 0) return [];
-    const now = this.now();
+  beginDelivery(interactionId: string): boolean {
     const execute = this.database.transaction(() => {
-      for (const interaction of interactions) {
-        this.deactivateBindings(interaction.interactionId, now);
-        this.database
-          .prepare("UPDATE interactions SET state = 'queued', message_id = NULL, chat_id = NULL, thread_id = NULL, updated_at = ? WHERE id = ? AND state <> 'answered'")
-          .run(now, interaction.interactionId);
-      }
+      const row = this.database.prepare('SELECT state FROM interactions WHERE id = ?').get(interactionId) as
+        | { state: InteractionState }
+        | undefined;
+      if (row === undefined) throw new InteractionNotFound(`interaction not found: ${interactionId}`);
+      if (row.state !== 'queued') return false;
+      this.database
+        .prepare("UPDATE interactions SET state = 'delivery_uncertain', updated_at = ? WHERE id = ?")
+        .run(this.now(), interactionId);
+      return true;
     });
-    execute.immediate();
-    return this.listPendingDelivery().filter((interaction) => interactions.some((candidate) => candidate.interactionId === interaction.interactionId));
+    return execute.immediate();
+  }
+
+  selectPendingForContext(chatId: number, threadId: number | null, userId: number): PendingDeliverySelection[] {
+    const rows = this.database
+      .prepare(`${interactionSelect}
+        WHERE i.state IN ('queued', 'delivered') AND i.kind <> 'notice'
+          AND i.allowed_user_id = ?
+          AND json_extract(i.destination_json, '$.chatId') = ?
+          AND json_extract(i.destination_json, '$.threadId') IS ?
+        ORDER BY i.updated_at, i.id`)
+      .all(userId, chatId, threadId) as InteractionRow[];
+    return rows.map((row) => this.mapInteraction(row)).map((interaction) => ({
+      interaction,
+      replaceDelivered: interaction.state === 'delivered',
+    }));
+  }
+
+  requeueDeliveredForContext(interactionId: string, chatId: number, threadId: number | null, userId: number): boolean {
+    const execute = this.database.transaction(() => {
+      const result = this.database
+        .prepare(`UPDATE interactions SET state = 'queued', updated_at = ?
+          WHERE id = ? AND state = 'delivered' AND kind <> 'notice'
+            AND allowed_user_id = ?
+            AND json_extract(destination_json, '$.chatId') = ?
+            AND json_extract(destination_json, '$.threadId') IS ?`)
+        .run(this.now(), interactionId, userId, chatId, threadId);
+      return result.changes === 1;
+    });
+    return execute.immediate();
   }
 
   recordDeliveryAttempt(
     interactionId: string,
     status: 'failed' | 'uncertain',
     errorCode: string | null,
+    options: { admitted?: boolean; exhausted?: boolean } = {},
   ): number {
     const execute = this.database.transaction(() => {
       const row = this.database.prepare('SELECT state FROM interactions WHERE id = ?').get(interactionId) as
@@ -452,6 +482,11 @@ export class InteractionStore {
         this.database
           .prepare("UPDATE interactions SET state = 'delivery_uncertain', updated_at = ? WHERE id = ?")
           .run(now, interactionId);
+      } else if (row.state === 'queued' || options.admitted === true) {
+        const nextState = options.exhausted ? 'failed' : 'queued';
+        this.database
+          .prepare('UPDATE interactions SET state = ?, updated_at = ? WHERE id = ?')
+          .run(nextState, now, interactionId);
       }
       return attempt;
     });
@@ -479,11 +514,21 @@ export class InteractionStore {
         .run(interactionId, attempt, now);
       this.deactivateBindings(interactionId, now);
       this.insertBindings(interactionId, row.revision, delivery.bindings, now);
-      this.database
-        .prepare(
-          "UPDATE interactions SET state = 'delivered', message_id = ?, chat_id = ?, thread_id = ?, updated_at = ? WHERE id = ?",
-        )
-        .run(delivery.messageId, delivery.chatId, delivery.threadId, now, interactionId);
+      try {
+        this.database
+          .prepare(
+            "UPDATE interactions SET state = 'delivered', message_id = ?, chat_id = ?, thread_id = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(delivery.messageId, delivery.chatId, delivery.threadId, now, interactionId);
+      } catch (cause) {
+        if (
+          cause !== null && typeof cause === 'object' &&
+          'code' in cause && cause.code === 'SQLITE_CONSTRAINT_TRIGGER'
+        ) {
+          throw new ReceiptPersistenceFailure({ cause });
+        }
+        throw cause;
+      }
       return attempt;
     });
     return execute.immediate();

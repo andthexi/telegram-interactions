@@ -5,12 +5,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ResultLifecycle } from '../src/lifecycle.js';
-import { Reconciler } from '../src/reconciler.js';
 import { InteractionService } from '../src/service.js';
 import { InteractionStore, StaleCallback, UnauthorizedContext } from '../src/store.js';
 import type { ActionBinding, InteractionRecord, SubmissionRequest } from '../src/store.js';
-import { TelegramDelivery, TelegramDeliveryError } from '../src/telegram.js';
-import type { InlineButton, SentMessage, TelegramTransport } from '../src/telegram.js';
 
 const common = {
   schemaVersion: 1 as const,
@@ -48,25 +45,7 @@ const deliverWithBinding = (
   return token;
 };
 
-class RecoveringTransport implements TelegramTransport {
-  calls = 0;
-  constructor(private failuresRemaining: number) {}
-  async sendMessage(input: {
-    chatId: number;
-    threadId: number | null;
-    text: string;
-    buttons: InlineButton[][];
-  }): Promise<SentMessage> {
-    this.calls += 1;
-    if (this.failuresRemaining > 0) {
-      this.failuresRemaining -= 1;
-      throw new TelegramDeliveryError('offline');
-    }
-    return { messageId: 9_002, chatId: input.chatId, threadId: input.threadId };
-  }
-}
-
-describe('result lifecycle and reconciliation', () => {
+describe('result lifecycle', () => {
   let directory: string;
   let now: Date;
   let store: InteractionStore;
@@ -253,51 +232,4 @@ describe('result lifecycle and reconciliation', () => {
     ).toMatchObject({ ok: true, acknowledged: true });
   });
 
-  it('retries unresolved delivery on a later reconciliation pass', async () => {
-    const interaction = store.submit('jobsearch', 'job-search', request('retry'));
-    const transport = new RecoveringTransport(3);
-    const delivery = new TelegramDelivery(store, transport, { sleep: async () => undefined });
-    const reconciler = new Reconciler(store, { delivery });
-
-    expect(await reconciler.runOnce()).toMatchObject({ retried: 1, delivered: 0, failed: 1 });
-    expect(await reconciler.runOnce()).toMatchObject({ retried: 1, delivered: 1, failed: 0 });
-    expect(transport.calls).toBe(4);
-    expect(store.getInteraction(interaction.interactionId).state).toBe('delivered');
-  });
-
-  it('records heartbeats and emits one delayed recovery notice after reconnect', async () => {
-    store.recordHealthEvent('telegram_disconnected', { code: 'offline' });
-    const notices: string[] = [];
-    const reconciler = new Reconciler(store, { recoveryNotifier: async (message) => notices.push(message) });
-
-    expect((await reconciler.runOnce()).recoveryNoticeEmitted).toBe(true);
-    expect((await reconciler.runOnce()).recoveryNoticeEmitted).toBe(false);
-    expect(notices).toEqual(['Telegram interaction delivery recovered after an outage.']);
-    expect(store.healthEvents('heartbeat')).toHaveLength(2);
-    expect(store.healthEvents('telegram_recovery_notice')).toHaveLength(1);
-  });
-
-  it('allows at most one service restart attempt per outage and has no gateway restart hook', async () => {
-    let attempts = 0;
-    const reconciler = new Reconciler(store, {
-      restartService: async () => {
-        attempts += 1;
-        return true;
-      },
-    });
-
-    expect((await reconciler.runOnce({ telegramConnected: false })).restartAttempted).toBe(true);
-    expect((await reconciler.runOnce({ telegramConnected: false })).restartAttempted).toBe(false);
-    expect(attempts).toBe(1);
-    expect(store.healthEvents('service_restart_attempt')).toHaveLength(1);
-  });
-
-  it('deletes only acknowledged answers after the seven-day retention window', () => {
-    const old = store.submit('jobsearch', 'job-search', request('cleanup'));
-    store.recordResult(old.interactionId, { acknowledged: true }, 1);
-    store.ackResult('jobsearch', 'job-search', old.interactionId, 1);
-    now = new Date(now.getTime() + 8 * 24 * 60 * 60 * 1_000);
-
-    expect(new Reconciler(store).cleanup()).toEqual([old.interactionId]);
-  });
 });

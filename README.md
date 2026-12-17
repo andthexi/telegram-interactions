@@ -1,9 +1,9 @@
 # Telegram Interaction Service
 
 A local Node.js 22 / TypeScript service core for bounded Telegram decisions. It owns a central
-SQLite database, exposes a newline-delimited JSON API on an owner-only Unix socket, renders four
-typed interaction primitives, validates Telegram callback/reply bindings, and delivers typed
-results to their owning workflow. It never invokes an LLM or interprets workflow semantics.
+SQLite database, exposes a newline-delimited JSON API on one owner-only Unix socket, renders six
+typed interaction kinds, validates Telegram callback/reply bindings, and stores typed results for
+workflow clients to poll and acknowledge. It never invokes an LLM or interprets workflow semantics.
 
 > **Safety boundary:** this repository contains a standalone composition root and runtime wiring, but no production bot token, live poller deployment, systemd unit, production path discovery, or automatic migration. `src/application.ts` is the injectable fixture-safe composition seam; `src/main.ts` only loads configuration and constructs the real bot when directly executed. Tests use temporary files and fake transports. `GrammyTransport` is an injected adapter only; constructing it does not contact Telegram.
 
@@ -12,12 +12,7 @@ results to their owning workflow. It never invokes an LLM or interprets workflow
 - Node.js 22 or newer
 - npm 10 or newer
 
-1. Clone this repository and run `npm install`.
-2. Copy `.env.example` to `.env` and configure the Bot token, local database, two sockets, and default destination/operator.
-3. Configure the same control/result socket locations in `job-search-reports/.env` using `JOBSEARCH_INTERACTIONS_SOCKET` and `JOBSEARCH_INTERACTION_EVENTS_SOCKET`.
-4. Run `npm run check`, then run the standalone app with `npm start`.
-
-- `node --import tsx ./src/main.ts` or compiled `node dist/main.js` constructs and runs the live grammY bot only as the executable entry point; `createInteractionApplication` is the injectable composition root used in tests. No Hermes installation or profile is needed.```bash
+```bash
 cd /path/to/telegram-interactions
 npm install
 npm run typecheck
@@ -30,6 +25,10 @@ npm run check
 Start the service with `npm start`. Node loads `.env` when it exists via
 `--env-file-if-exists=.env`. The app rejects missing settings, so supply the repo-owned
 `.env` or explicitly provide the required values in the process environment.
+
+`node --import tsx ./src/main.ts` or compiled `node dist/main.js` constructs and runs the live grammY
+bot only as the executable entry point; `createInteractionApplication` is the injectable composition
+root used in tests. No Hermes installation or profile is needed.
 
 ## Architecture
 
@@ -45,28 +44,27 @@ UnixSocketServer -> InteractionService -> InteractionStore -> SQLite
                                                 ^
                                                 |
 Telegram update adapter -> ResultLifecycle <- TelegramDelivery -> TelegramTransport
-                                                    |
-                                               Reconciler
 ```
 
-Only the service process receives a writable `InteractionStore`. Local clients submit and consume
-results through the socket. A deployment composition root would inject one grammY API instance,
-route callbacks/replies into `ResultLifecycle`, and schedule `Reconciler`; that live wiring is
-intentionally outside this prototype.
+Only the service process receives a writable `InteractionStore`. Local clients submit and look up
+interactions, then poll results and acknowledge them after their own durable commit. Telegram callbacks
+and replies create results through `ResultLifecycle`; the same process serializes delivery work and
+owns the essential Telegram poller. An unexpected poller exit or failure is fatal to application
+lifetime; the executable main path exits nonzero after cleanup.
 
 ## Modules
 
 | Path | Responsibility |
 | --- | --- |
-| `src/schemas.ts` | Strict Zod validation for the four versioned primitives and reply text. |
-| `src/config.ts` | Required settings and bounded reconciliation intervals. |
-| `src/socket-paths.ts` | Per-repository resolution of required relative/absolute Unix socket paths. |
-| `src/store.ts` | Single-writer SQLite schema, transactions, idempotency, bindings, exactly-once results, health, retention. |
-| `src/service.ts` | Deterministic `submit`, `poll-results`, `ack-result`, and `heartbeat` dispatcher. |
+| `src/schemas.ts` | Strict Zod validation for the six supported kinds and reply text. |
+| `src/config.ts` | Required settings and bounded delivery interval. |
+| `src/socket-paths.ts` | Per-repository resolution of required relative/absolute database and control socket paths. |
+| `src/store.ts` | Single-writer SQLite schema, transactions, idempotency, bindings, exactly-once results, health, explicit cleanup APIs. |
+| `src/service.ts` | Deterministic `submit`, `lookup`, `poll-results`, `ack-result`, and `heartbeat` dispatcher. |
 | `src/socket-api.ts` | Bounded NDJSON server with owner-only socket permissions. |
-| `src/telegram.ts` | Renderer, opaque actions, three-attempt delivery, fakeable transport, and grammY adapter. |
+| `src/telegram.ts` | Renderer, opaque actions, bounded delivery attempts, receipt persistence, fakeable transport, and grammY adapter. |
 | `src/lifecycle.ts` | Callback identity/context checks, wizard progression, direct-reply validation, result creation. |
-| `src/reconciler.ts` | Pending-delivery retries, heartbeat/outage recovery, one service-restart hook, seven-day cleanup. |
+| `src/runtime.ts` | One control socket, serialized delivery pump, callback/reply handlers, and poller lifetime. |
 | `src/inventory.ts` | Explicit-path, non-overwriting, content-minimizing snapshot inventory scaffolding. |
 | `tests/` | Temporary SQLite/socket fixtures and fake transports; no credentials or network. |
 
@@ -81,10 +79,17 @@ intentionally outside this prototype.
 6. The `results.interaction_id` uniqueness constraint plus transactional state changes creates at
    most one result. A stale/replayed Telegram action cannot create another.
 7. Workflows poll only their namespace/workflow and acknowledge by interaction ID plus revision.
-8. Cleanup removes only answered, workflow-acknowledged interactions at least seven days old.
+8. A service acknowledgement means the interaction was accepted by the service; it does not mean
+   Telegram delivery or a human response has happened. A `notice` has no callback result.
 
 Submit callers may omit `destination` and `allowedUserId`; the service resolves those fields from
 its fixed `.env` defaults. Explicit request values remain supported as overrides for compatibility.
+
+## Supported interaction kinds
+
+`notice`, `notification`, `single_enum`, `multi_enum_object`, `reply_text`, and
+`choice_with_optional_reply`. `notice` is presented without response controls. Other kinds use
+bounded callback choices and/or validated direct replies; the service stores the resulting typed value.
 
 ## Multi-field packet bound
 
@@ -93,14 +98,22 @@ bound for keeping Telegram wizards bounded, reviewable, and predictable; it is n
 limit. A decision containing more than 8 fields must be split into multiple related immutable
 packets, each with its own packet identity, interaction, and result lifecycle.
 
-## Resending unanswered interactions
+## Delivery and result recovery
 
-Send `/pending` (or `/pending@botname`) in the destination chat/topic to resend every unanswered
-interaction bound to that chat/topic and the invoking allowed user. The command reuses each
-existing interaction ID and idempotency record; it does not create new interactions. Answered
-interactions are never resent, and other users' or destinations' interactions are not exposed.
-The command always sends an acknowledgement; when the scoped set is empty, the acknowledgement is
-`No unanswered interactions.`.
+The sender admits and serializes work through the runtime pump. Each send has at most three bounded
+attempts. A definite exhausted failure is recorded as failed. An ambiguous send is held as
+`delivery_uncertain`; do not resend uncertain work automatically because the original message may
+already exist. A confirmed Telegram receipt that could not be persisted is retained in-process and
+may be persisted on a later pump pass without sending again. This receipt recovery is process-local,
+not a durable or restart recovery mechanism.
+
+Use `/pending` (or `/pending@botname`) in the destination chat/topic to request a scoped check and
+replacement of eligible unanswered response cards. It does not create new interactions or results.
+An acknowledgement notice is best-effort presentation, not evidence of a human result.
+
+Clients poll `poll-results` on the control socket. Polling is at-least-once until acknowledged. A
+client must durably commit its workflow result and wake marker before calling `ack-result`; otherwise
+it can lose its own retry signal.
 
 See [OPERATIONS.md](OPERATIONS.md) for the protocol and recovery contract, and
 [migration/README.md](migration/README.md) for the inventory safety boundary.
